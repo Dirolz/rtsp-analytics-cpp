@@ -1,0 +1,165 @@
+name: rtsp-analytics
+
+x-app: &app
+  image: rtsp-analytics-cpp:local
+  build: .
+  restart: unless-stopped
+  stop_grace_period: 30s
+  environment: &environment
+    KAFKA_BROKERS: kafka:9092
+    REDIS_HOST: redis
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    API_DB_DSN: "postgresql://${POSTGRES_USER:-rtsp}:${POSTGRES_PASSWORD:-rtsp_local_password}@api-db:5432/rtsp?connect_timeout=5"
+    ORCHESTRATOR_DB_DSN: "postgresql://${POSTGRES_USER:-rtsp}:${POSTGRES_PASSWORD:-rtsp_local_password}@orchestrator-db:5432/rtsp?connect_timeout=5"
+    DATA_DB_DSN: "postgresql://${POSTGRES_USER:-rtsp}:${POSTGRES_PASSWORD:-rtsp_local_password}@data-db:5432/rtsp?connect_timeout=5"
+  depends_on: &app-dependencies
+    api-db: {condition: service_healthy}
+    orchestrator-db: {condition: service_healthy}
+    data-db: {condition: service_healthy}
+    kafka-init: {condition: service_completed_successfully}
+    redis: {condition: service_healthy}
+
+x-postgres: &postgres
+  image: postgres:16.6-bookworm
+  restart: unless-stopped
+  environment:
+    POSTGRES_USER: ${POSTGRES_USER:-rtsp}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rtsp_local_password}
+    POSTGRES_DB: rtsp
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+    interval: 5s
+    timeout: 3s
+    retries: 20
+
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_MESSAGE_MAX_BYTES: 12000000
+      KAFKA_REPLICA_FETCH_MAX_BYTES: 12000000
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+  kafka-init:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka: {condition: service_healthy}
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        for topic in event heartbeat frame-inference prediction-inference; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$topic" --partitions 1 --replication-factor 1 --config max.message.bytes=12000000
+        done
+  redis:
+    image: redis:7.4.2-bookworm
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  api-db:
+    <<: *postgres
+    volumes:
+      - api-db-data:/var/lib/postgresql/data
+      - ./sql/api.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+  orchestrator-db:
+    <<: *postgres
+    volumes:
+      - orchestrator-db-data:/var/lib/postgresql/data
+      - ./sql/orchestrator.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+  data-db:
+    <<: *postgres
+    volumes:
+      - data-db-data:/var/lib/postgresql/data
+      - ./sql/data.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+  frame-reader-db:
+    <<: *postgres
+    volumes:
+      - frame-reader-db-data:/var/lib/postgresql/data
+      - ./sql/worker.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+  frame-preprocessor-db:
+    <<: *postgres
+    volumes:
+      - frame-preprocessor-db-data:/var/lib/postgresql/data
+      - ./sql/worker.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+  prediction-reader-db:
+    <<: *postgres
+    volumes:
+      - prediction-reader-db-data:/var/lib/postgresql/data
+      - ./sql/worker.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+  api:
+    <<: *app
+    command: ["api"]
+    ports: ["${API_PORT:-8080}:8080"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+  orchestrator:
+    <<: *app
+    command: ["orchestrator"]
+  frame-reader:
+    <<: *app
+    command: ["frame-reader"]
+    environment:
+      <<: *environment
+      SERVICE_DB_DSN: "postgresql://${POSTGRES_USER:-rtsp}:${POSTGRES_PASSWORD:-rtsp_local_password}@frame-reader-db:5432/rtsp?connect_timeout=5"
+    depends_on:
+      <<: *app-dependencies
+      frame-reader-db: {condition: service_healthy}
+  frame-preprocessor:
+    <<: *app
+    command: ["frame-preprocessor"]
+    environment:
+      <<: *environment
+      SERVICE_DB_DSN: "postgresql://${POSTGRES_USER:-rtsp}:${POSTGRES_PASSWORD:-rtsp_local_password}@frame-preprocessor-db:5432/rtsp?connect_timeout=5"
+    depends_on:
+      <<: *app-dependencies
+      frame-preprocessor-db: {condition: service_healthy}
+  prediction-reader:
+    <<: *app
+    command: ["prediction-reader"]
+    environment:
+      <<: *environment
+      SERVICE_DB_DSN: "postgresql://${POSTGRES_USER:-rtsp}:${POSTGRES_PASSWORD:-rtsp_local_password}@prediction-reader-db:5432/rtsp?connect_timeout=5"
+    depends_on:
+      <<: *app-dependencies
+      prediction-reader-db: {condition: service_healthy}
+  sender:
+    <<: *app
+    command: ["sender"]
+  inference:
+    <<: *app
+    command: ["inference"]
+
+volumes:
+  kafka-data:
+  api-db-data:
+  orchestrator-db-data:
+  data-db-data:
+  frame-reader-db-data:
+  frame-preprocessor-db-data:
+  prediction-reader-db-data:

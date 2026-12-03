@@ -1,0 +1,8 @@
+/build*/
+/.env
+*.log
+*.avi
+*.mp4
+__pycache__/
+.vscode/
+.idea/
